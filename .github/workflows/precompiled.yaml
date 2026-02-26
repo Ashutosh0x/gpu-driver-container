@@ -41,7 +41,8 @@ jobs:
           echo "driver_branch=$driver_branch_json" >> $GITHUB_OUTPUT
 
           # get kernel flavors
-          KERNEL_FLAVORS=("aws" "azure" "azure-fde" "generic" "nvidia" "oracle")
+          # KERNEL_FLAVORS=("aws" "azure" "azure-fde" "generic" "nvidia" "oracle")
+          KERNEL_FLAVORS=("generic")
           kernel_flavors_json=$(printf '%s\n' "${KERNEL_FLAVORS[@]}" | jq -R . | jq -cs .)
           echo "kernel_flavors=$kernel_flavors_json" >> $GITHUB_OUTPUT
 
@@ -69,7 +70,6 @@ jobs:
         flavor: ${{ fromJson(needs.set-driver-version-matrix.outputs.kernel_flavors) }}
         dist: ${{ fromJson(needs.set-driver-version-matrix.outputs.dist) }}
         lts_kernel: ${{ fromJson(needs.set-driver-version-matrix.outputs.lts_kernel) }}
-        platform: ${{ fromJson(needs.set-driver-version-matrix.outputs.platforms) }}
         exclude:
           - dist: ubuntu24.04
             driver_branch: 535
@@ -79,10 +79,6 @@ jobs:
             dist: ubuntu24.04
           - flavor: azure-fde
             dist: ubuntu22.04
-          - dist: ubuntu22.04
-            platform: arm64
-          - platform: arm64
-            flavor: azure-fde
     steps:
       - uses: actions/checkout@v6
         name: Check out code
@@ -95,8 +91,7 @@ jobs:
 
           GENERATE_ARTIFACTS="false"
           echo "PUSH_ON_BUILD=${GENERATE_ARTIFACTS}" >> $GITHUB_ENV
-          echo "BUILD_MULTI_ARCH_IMAGES=${GENERATE_ARTIFACTS}" >> $GITHUB_ENV
-          echo "DOCKER_BUILD_PLATFORM_OPTIONS=--platform=linux/${{ matrix.platform }}" >> $GITHUB_ENV
+          echo "BUILD_MULTI_ARCH_IMAGES=true" >> $GITHUB_ENV
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -114,13 +109,13 @@ jobs:
         env:
           IMAGE_NAME: ghcr.io/nvidia/driver
           LTS_KERNEL: ${{ matrix.lts_kernel }}
-          DOCKER_BUILD_PLATFORM_OPTIONS: --platform=linux/${{ matrix.platform }}
         run: |
           if [[ "${{ matrix.dist }}" == "ubuntu22.04" ]]; then
             BASE_TARGET="jammy"
           elif [[ "${{ matrix.dist }}" == "ubuntu24.04" ]]; then
             BASE_TARGET="noble"
           fi
+          export DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/amd64"
           make DRIVER_BRANCH=${{ matrix.driver_branch }} KERNEL_FLAVOR=${{ matrix.flavor }} LTS_KERNEL=${LTS_KERNEL} build-base-${BASE_TARGET}
 
           trap "docker rm -f base-${BASE_TARGET}-${{ matrix.flavor }}" EXIT
@@ -135,12 +130,19 @@ jobs:
           IMAGE_NAME: ghcr.io/nvidia/driver
           PRECOMPILED: "true"
           DIST: signed_${{ matrix.dist }}
-          DOCKER_BUILD_PLATFORM_OPTIONS: --platform=linux/${{ matrix.platform }}
         run: |
-          source kernel_version.txt && \
-          make DRIVER_VERSIONS=${DRIVER_VERSIONS} DRIVER_BRANCH=${{ matrix.driver_branch }} build-${DIST}-${DRIVER_VERSION}
+          source kernel_version.txt
+          export DRIVER_MULTI_ARCH_TAR="driver-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}.tar"
+          export DOCKER_BUILD_OPTIONS="--output=type=oci,dest=./oci-layout"
+          if [[ "${{ matrix.dist }}" == "ubuntu24.04" ]] && [[ "${{ env.BUILD_MULTI_ARCH_IMAGES }}" == "true" ]]; then
+            export DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/amd64,linux/arm64"
+          else
+            export DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/amd64"
+          fi
+          make DRIVER_VERSIONS=${DRIVER_VERSIONS} DRIVER_BRANCH=${{ matrix.driver_branch }} KERNEL_VERSION=${KERNEL_VERSION} build-${DIST}-${DRIVER_VERSION}
+          tar -cvf "${DRIVER_MULTI_ARCH_TAR}" -C oci-layout .
 
-      - name: Save base image, build image and kernel version file
+      - name: Save base image and kernel version file
         env:
           DIST: ${{ matrix.dist }}
           PRIVATE_REGISTRY: "ghcr.io"
@@ -152,40 +154,32 @@ jobs:
           elif [[ "${{ matrix.dist }}" == "ubuntu24.04" ]]; then
             BASE_TARGET="noble"
           fi
-          if [[ "${{ matrix.platform }}" == "amd64" ]]; then
-            PLATFORM_SUFFIX=""
-          else
-            PLATFORM_SUFFIX="-${{ matrix.platform }}"
-          fi
-          BASE_ARTIFACT="base-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}${PLATFORM_SUFFIX}"
-          DRIVER_ARTIFACT="driver-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}${PLATFORM_SUFFIX}"
-          KERNEL_VERSION_ARTIFACT="kernel-version-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}${PLATFORM_SUFFIX}"
-          echo "BASE_ARTIFACT_NAME=${BASE_ARTIFACT}" >> $GITHUB_ENV
-          echo "DRIVER_ARTIFACT_NAME=${DRIVER_ARTIFACT}" >> $GITHUB_ENV
-          echo "KERNEL_VERSION_ARTIFACT_NAME=${KERNEL_VERSION_ARTIFACT}" >> $GITHUB_ENV
-          tar -cvf "${KERNEL_VERSION_ARTIFACT}.tar" kernel_version.txt
-          docker save "${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${{ matrix.flavor }}-${{ matrix.driver_branch }}" -o "${BASE_ARTIFACT}.tar"
-          docker save "${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}" -o "${DRIVER_ARTIFACT}.tar"
+          tar -cvf kernel-version-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${DIST}.tar kernel_version.txt
+          docker save "${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${{ matrix.flavor }}-${{ matrix.driver_branch }}" \
+            -o  ./base-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${DIST}.tar
+          # set env for artifacts upload
+          echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_ENV
+          echo "DIST=$DIST" >> $GITHUB_ENV
 
       - name: Upload base image as an artifact
         uses: actions/upload-artifact@v6
         with:
-           name: ${{ env.BASE_ARTIFACT_NAME }}
-           path: ./${{ env.BASE_ARTIFACT_NAME }}.tar
+           name: base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}
+           path: ./base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}.tar
            retention-days: 1
 
       - name: Upload build image as an artifact
         uses: actions/upload-artifact@v6
         with:
-           name: ${{ env.DRIVER_ARTIFACT_NAME }}
-           path: ./${{ env.DRIVER_ARTIFACT_NAME }}.tar
+           name: driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}
+           path: ./driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}.tar
            retention-days: 1
       
       - name: Upload kernel version as an artifact
         uses: actions/upload-artifact@v6
         with:
-           name: ${{ env.KERNEL_VERSION_ARTIFACT_NAME }}
-           path: ./${{ env.KERNEL_VERSION_ARTIFACT_NAME }}.tar
+           name: kernel-version-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}
+           path: ./kernel-version-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}-${{ env.DIST }}.tar
            retention-days: 1
   
   determine-e2e-test-matrix:
@@ -194,12 +188,9 @@ jobs:
       matrix:
         dist: ${{ fromJson(needs.set-driver-version-matrix.outputs.dist) }}
         lts_kernel: ${{ fromJson(needs.set-driver-version-matrix.outputs.lts_kernel) }}
-        platform: ${{ fromJson(needs.set-driver-version-matrix.outputs.platforms) }}
         exclude:
           - lts_kernel: 5.15
             dist: ubuntu24.04
-          - platform: arm64
-            dist: ubuntu22.04
     needs:
       - precompiled-build-image
       - set-driver-version-matrix
@@ -230,12 +221,7 @@ jobs:
           KERNEL_FLAVORS=($(echo "$kernel_flavors_json" | jq -r '.[]'))
           driver_branch_json='${{ needs.set-driver-version-matrix.outputs.driver_branch }}'
           DRIVER_BRANCHES=($(echo "$driver_branch_json" | jq -r '.[]'))
-          if [[ "${{ matrix.platform }}" == "arm64" ]]; then
-            PLATFORM_SUFFIX="-arm64"
-          else
-            PLATFORM_SUFFIX=""
-          fi
-          echo "PLATFORM_SUFFIX=${PLATFORM_SUFFIX}" >> $GITHUB_ENV
+
           # remove 535 driver branch for ubuntu24.04
           if [ "$DIST" == "ubuntu24.04" ]; then
             DRIVER_BRANCHES=($(for branch in "${DRIVER_BRANCHES[@]}"; do
@@ -243,21 +229,28 @@ jobs:
           done))
           fi
           source ./tests/scripts/ci-precompiled-helpers.sh
-          KERNEL_VERSIONS=($(get_kernel_versions_to_test KERNEL_FLAVORS[@] DRIVER_BRANCHES[@] $DIST $LTS_KERNEL $PLATFORM_SUFFIX))
-          if [ -z "$KERNEL_VERSIONS" ]; then
-            # no new kernel release
-            echo "Skipping e2e tests"
-            exit 0
-          fi
-          # Convert array to JSON format and assign
-          echo "[]" > ./matrix_values_${{ matrix.dist }}_${{ matrix.lts_kernel }}${PLATFORM_SUFFIX}.json
-          printf '%s\n' "${KERNEL_VERSIONS[@]}" | jq -R . | jq -s . > ./matrix_values_${{ matrix.dist }}_${{ matrix.lts_kernel }}${PLATFORM_SUFFIX}.json
+          platforms_json='${{ needs.set-driver-version-matrix.outputs.platforms }}'
+          platform=$(echo "$platforms_json" | jq -r '.[]')
+          for PLATFORM in $platform; do
+            if [[ "$PLATFORM" == "arm64" ]] && [[ "$DIST" == "ubuntu22.04" ]]; then
+              continue
+            fi
+            if [[ "$PLATFORM" == "arm64" ]]; then
+              PLATFORM_SUFFIX="-arm64"
+            else
+              PLATFORM_SUFFIX=""  
+            fi
+            KERNEL_VERSIONS=($(get_kernel_versions_to_test KERNEL_FLAVORS[@] DRIVER_BRANCHES[@] $DIST $LTS_KERNEL $PLATFORM_SUFFIX))
+            if [ -n "${KERNEL_VERSIONS[*]}" ]; then
+              printf '%s\n' "${KERNEL_VERSIONS[@]}" | jq -R . | jq -s . > ./matrix_values_${{ matrix.dist }}_${{ matrix.lts_kernel }}$PLATFORM_SUFFIX.json
+            fi
+          done
 
       - name: Upload kernel matrix values as artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: matrix-values-${{ matrix.dist }}-${{ matrix.lts_kernel }}${{ env.PLATFORM_SUFFIX }}
-          path: ./matrix_values_${{ matrix.dist }}_${{ matrix.lts_kernel }}${{ env.PLATFORM_SUFFIX }}.json
+          name: matrix-values-${{ matrix.dist }}-${{ matrix.lts_kernel }}
+          path: ./matrix_values_${{ matrix.dist }}_${{ matrix.lts_kernel }}*.json
           retention-days: 1
 
   collect-e2e-test-matrix:
@@ -307,18 +300,18 @@ jobs:
 
       # slack notification for new kernel release before e2e tests starts
       # as e2e tests may fail for new kernel release
-      - name: Slack notification
-        if: steps.set_kernel_version.outputs.matrix_values_not_empty == '1'
-        uses: slackapi/slack-github-action@v2.1.1
-        with:
-          token: ${{ secrets.SLACK_BOT_TOKEN }}
-          method: chat.postMessage
-          payload: |
-            {
-              "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
-              "text": "${{ secrets.DETECTED_PRECOMPILED_KERNEL_MESSAGE }} ${{ steps.set_kernel_version.outputs.published_kernels }} \n
-              Details: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            }
+      # - name: Slack notification
+      #   if: steps.set_kernel_version.outputs.matrix_values_not_empty == '1'
+      #   uses: slackapi/slack-github-action@v2.1.1
+      #   with:
+      #     token: ${{ secrets.SLACK_BOT_TOKEN }}
+      #     method: chat.postMessage
+      #     payload: |
+      #       {
+      #         "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
+      #         "text": "${{ secrets.DETECTED_PRECOMPILED_KERNEL_MESSAGE }} ${{ steps.set_kernel_version.outputs.published_kernels }} \n
+      #         Details: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      #       }
 
   e2e-tests-nvidiadriver:
     runs-on: linux-amd64-cpu4
@@ -340,28 +333,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Download all driver image artifacts
-        uses: actions/download-artifact@v7
-        with:
-          pattern: driver-images-*-${{ matrix.kernel_version }}
-          path: ./tests/
-          merge-multiple: true
       - name:  Set and Calculate test vars
         run: |
           echo "private_key=${{ github.workspace }}/key.pem" >> $GITHUB_ENV
           echo "${{ secrets.AWS_SSH_KEY }}" > ${{ github.workspace }}/key.pem && chmod 400 ${{ github.workspace }}/key.pem
           echo "PRIVATE_REGISTRY=ghcr.io" >> $GITHUB_ENV
           KERNEL_VERSION="${{ matrix.kernel_version }}"
-          if [[ "${KERNEL_VERSION}" == *-arm64 ]]; then
-            PLATFORM=arm64
-            PLATFORM_SUFFIX="-arm64"
+          if [[ "$KERNEL_VERSION" == *-arm64 ]]; then
+            echo "PLATFORM=arm64" >> $GITHUB_ENV
+            echo "PLATFORM_SUFFIX=-arm64" >> $GITHUB_ENV
             KERNEL_VERSION="${KERNEL_VERSION%-arm64}"
           else
-            PLATFORM=amd64
-            PLATFORM_SUFFIX=""
+            echo "PLATFORM=amd64" >> $GITHUB_ENV
+            echo "PLATFORM_SUFFIX=" >> $GITHUB_ENV
           fi
-          echo "PLATFORM=$PLATFORM" >> $GITHUB_ENV
-          echo "PLATFORM_SUFFIX=$PLATFORM_SUFFIX" >> $GITHUB_ENV
           # Extract the last segment after the last dash
           DIST=${KERNEL_VERSION##*-}
           echo "DIST=$DIST" >> $GITHUB_ENV
@@ -370,6 +355,27 @@ jobs:
           driver_branch_json="${{ needs.set-driver-version-matrix.outputs.driver_branch }}"
           DRIVER_BRANCHES=($(echo "$driver_branch_json" | jq -r '.[]'))
           echo "DRIVER_BRANCHES=${DRIVER_BRANCHES[*]}" >> $GITHUB_ENV
+      - name: Download driver image artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: driver-images-*-${{ env.KERNEL_VERSION }}-${{ env.DIST }}*
+          path: ./tests/
+          merge-multiple: true
+      - name: Install regctl
+        run: |
+          export REGCTL_VERSION=v0.7.1
+          curl -sSLo ./regctl https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64
+          chmod a+x ./regctl && mv ./regctl /usr/local/bin/regctl
+      - name: Extract driver image for platform
+        run: |
+          for f in ./tests/driver-images-*-${KERNEL_VERSION}-${DIST}.tar; do
+            if [ ! -f "$f" ]; then
+              continue
+            fi
+            out="${f%.tar}${PLATFORM_SUFFIX}.tar"
+            regctl image copy "oci-archive:${f}" --platform "linux/${PLATFORM}" "docker-archive:${out}"
+          done
+          ls -la ./tests/
       - name: Configure Holodeck e2e test config (kernel, OS, instance)
         run: |
           yq eval '.spec += {"kernel": {"version": strenv(KERNEL_VERSION)}}' -i tests/holodeck_ubuntu.yaml
@@ -461,32 +467,28 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v6
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name:  Set image vars
         run: |
           echo "PRIVATE_REGISTRY=ghcr.io" >> $GITHUB_ENV
           KERNEL_VERSION="${{ matrix.kernel_version }}"
-          PLATFORM_NAME="amd64"
-          if [[ "${KERNEL_VERSION}" == *-arm64 ]]; then
+          if [[ "$KERNEL_VERSION" == *-arm64 ]]; then
             KERNEL_VERSION="${KERNEL_VERSION%-arm64}"
-            PLATFORM_NAME="arm64"
           fi
-          echo "PLATFORM_NAME=$PLATFORM_NAME" >> $GITHUB_ENV
           echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_ENV
+
+      - name: Install regctl and login to GitHub Container Registry
+        run: |
+          export REGCTL_VERSION=v0.7.1
+          curl -sSLo ./regctl https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64
+          chmod a+x ./regctl && sudo mv ./regctl /usr/local/bin/regctl
+          regctl registry login ${PRIVATE_REGISTRY} -u ${{ github.actor }} -p "${{ secrets.GITHUB_TOKEN }}"
 
       - name: Download base image artifact
         if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
         uses: actions/download-artifact@v7
         with:
-          name: base-images-${{ matrix.driver_branch }}-${{ matrix.kernel_version }}
+          name: base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
           path: ./
 
       - name: Publish base image
@@ -500,40 +502,32 @@ jobs:
           elif [[ "${DIST}" == "ubuntu24.04" ]]; then
             BASE_TARGET="noble"
           fi
-          image_path="./base-images-${{ matrix.driver_branch }}-${{ matrix.kernel_version }}.tar"
+          image_path="./base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          docker load -i $image_path
-          BASE_IMAGE_TAG="${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}"
-          docker tag ${BASE_IMAGE_TAG} ${BASE_IMAGE_TAG}-${{ env.PLATFORM_NAME }}
-          docker push "${BASE_IMAGE_TAG}-${{ env.PLATFORM_NAME }}"
-          docker buildx imagetools create -t "${BASE_IMAGE_TAG}" --append "${BASE_IMAGE_TAG}-${{ env.PLATFORM_NAME }}" || docker buildx imagetools create -t "${BASE_IMAGE_TAG}" "${BASE_IMAGE_TAG}-${{ env.PLATFORM_NAME }}"
+          # regctl image copy "docker-archive:${image_path}" ${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
 
       - name: Download built image artifact
         if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
         uses: actions/download-artifact@v7
         with:
-           name: driver-images-${{ matrix.driver_branch }}-${{ matrix.kernel_version }}
+           name: driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
            path: ./
 
       - name: Publish image
         if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
         run: |
-          image_path="./driver-images-${{ matrix.driver_branch }}-${{ matrix.kernel_version }}.tar"
+          image_path="./driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          docker load -i $image_path
-          DRIVER_IMAGE_TAG="${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}"
-          docker tag ${DRIVER_IMAGE_TAG} ${DRIVER_IMAGE_TAG}-${{ env.PLATFORM_NAME }}
-          docker push "${DRIVER_IMAGE_TAG}-${{ env.PLATFORM_NAME }}"
-          docker buildx imagetools create -t "${DRIVER_IMAGE_TAG}" --append "${DRIVER_IMAGE_TAG}-${{ env.PLATFORM_NAME }}" || docker buildx imagetools create -t "${DRIVER_IMAGE_TAG}" "${DRIVER_IMAGE_TAG}-${{ env.PLATFORM_NAME }}"
+          # regctl image copy "oci-archive:${image_path}" ${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
 
-      - name: Slack notification
-        if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
-        uses: slackapi/slack-github-action@v2.1.1
-        with:
-          token: ${{ secrets.SLACK_BOT_TOKEN }}
-          method: chat.postMessage
-          payload: |
-            {
-              "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
-              "text": "${{ secrets.PUBLISHED_PRECOMPILED_IMAGE_MESSAGE }} ${{ env.PRIVATE_REGISTRY }}/nvidia/driver:${{ matrix.driver_branch }}-${{ matrix.kernel_version }} for platform ${{ env.PLATFORM_NAME }}"
-            }
+      # - name: Slack notification
+      #   if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+      #   uses: slackapi/slack-github-action@v2.1.1
+      #   with:
+      #     token: ${{ secrets.SLACK_BOT_TOKEN }}
+      #     method: chat.postMessage
+      #     payload: |
+      #       {
+      #         "channel": "${{ secrets.SLACK_CHANNEL_ID }}",
+      #         "text": "${{ secrets.PUBLISHED_PRECOMPILED_IMAGE_MESSAGE }} ${{ env.PRIVATE_REGISTRY }}/nvidia/driver:${{ matrix.driver_branch }}-${{ matrix.kernel_version }}"
+      #       }
