@@ -368,7 +368,7 @@ jobs:
         run: |
           export REGCTL_VERSION=v0.7.1
           curl -sSLo ./regctl https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64
-          chmod a+x ./regctl && mv ./regctl /usr/local/bin/regctl
+          chmod a+x ./regctl && sudo mv ./regctl /usr/local/bin/regctl
       - name: Extract driver image for platform
         run: |
           for f in ./tests/driver-images-*-${KERNEL_VERSION}-${DIST}.tar; do
