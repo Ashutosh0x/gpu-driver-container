@@ -186,6 +186,8 @@ jobs:
   determine-e2e-test-matrix:
     runs-on: linux-amd64-cpu4
     strategy:
+      fail-fast: false
+      max-parallel: 1
       matrix:
         dist: ${{ fromJson(needs.set-driver-version-matrix.outputs.dist) }}
         lts_kernel: ${{ fromJson(needs.set-driver-version-matrix.outputs.lts_kernel) }}
