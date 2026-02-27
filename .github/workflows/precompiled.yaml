@@ -135,7 +135,7 @@ jobs:
         run: |
           source kernel_version.txt
           export DRIVER_MULTI_ARCH_TAR="driver-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}.tar"
-          export DOCKER_BUILD_OPTIONS="--output=type=oci,dest=./${DRIVER_MULTI_ARCH_TAR},name=driver:latest"
+          export DOCKER_BUILD_OPTIONS="--output=type=oci,dest=./${DRIVER_MULTI_ARCH_TAR}"
           if [[ "${{ matrix.dist }}" == "ubuntu24.04" ]] && [[ "${{ env.BUILD_MULTI_ARCH_IMAGES }}" == "true" ]]; then
             export DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/amd64,linux/arm64"
           else
@@ -366,11 +366,9 @@ jobs:
           pattern: driver-images-*-${{ env.KERNEL_VERSION }}-${{ env.DIST }}*
           path: ./tests/
           merge-multiple: true
-      - name: Install regctl
+      - name: Install skopeo
         run: |
-          export REGCTL_VERSION=v0.7.1
-          curl -sSLo ./regctl https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64
-          chmod a+x ./regctl && sudo mv ./regctl /usr/local/bin/regctl
+          sudo apt-get update && sudo apt-get install -y skopeo
       - name: Extract driver image for platform
         run: |
           ls -la ./tests/
@@ -379,7 +377,7 @@ jobs:
               continue
             fi
             out="${f%.tar}${PLATFORM_SUFFIX}.tar"
-            regctl image copy "oci-archive:${f}:latest" --platform "linux/${PLATFORM}"   "docker-archive:${GITHUB_WORKSPACE}/tests/tmp.tar"
+            skopeo copy --override-os linux --override-arch "${PLATFORM}" "oci-archive:${f}" "docker-archive:${GITHUB_WORKSPACE}/tests/tmp.tar"
             mv "${GITHUB_WORKSPACE}/tests/tmp.tar" "${out}"
           done
           ls -la ./tests/
@@ -484,12 +482,9 @@ jobs:
           fi
           echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_ENV
 
-      - name: Install regctl and login to GitHub Container Registry
+      - name: Install skopeo
         run: |
-          export REGCTL_VERSION=v0.7.1
-          curl -sSLo ./regctl https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64
-          chmod a+x ./regctl && sudo mv ./regctl /usr/local/bin/regctl
-          regctl registry login ${PRIVATE_REGISTRY} -u ${{ github.actor }} -p "${{ secrets.GITHUB_TOKEN }}"
+          sudo apt-get update && sudo apt-get install -y skopeo
 
       - name: Download base image artifact
         if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
@@ -511,7 +506,7 @@ jobs:
           fi
           image_path="./base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          # regctl image copy "docker-archive:${image_path}" ${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
+          # skopeo copy "docker-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
 
       - name: Download built image artifact
         if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
@@ -525,7 +520,7 @@ jobs:
         run: |
           image_path="./driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          # regctl image copy "oci-archive:${image_path}" ${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
+          # skopeo copy "oci-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
 
       # - name: Slack notification
       #   if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
