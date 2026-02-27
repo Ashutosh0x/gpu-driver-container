@@ -135,7 +135,7 @@ jobs:
         run: |
           source kernel_version.txt
           export DRIVER_MULTI_ARCH_TAR="driver-images-${{ matrix.driver_branch }}-${KERNEL_VERSION}-${{ matrix.dist }}.tar"
-          export DOCKER_BUILD_OPTIONS="--output=type=oci,dest=./${DRIVER_MULTI_ARCH_TAR}"
+          export DOCKER_BUILD_OPTIONS="--output=type=oci,dest=./${DRIVER_MULTI_ARCH_TAR},name=driver:latest"
           if [[ "${{ matrix.dist }}" == "ubuntu24.04" ]] && [[ "${{ env.BUILD_MULTI_ARCH_IMAGES }}" == "true" ]]; then
             export DOCKER_BUILD_PLATFORM_OPTIONS="--platform=linux/amd64,linux/arm64"
           else
@@ -379,7 +379,8 @@ jobs:
               continue
             fi
             out="${f%.tar}${PLATFORM_SUFFIX}.tar"
-            regctl image copy "oci-archive:${f}" --platform "linux/${PLATFORM}"  "docker-archive:${out}"
+            regctl image copy "oci-archive:${f}:latest" --platform "linux/${PLATFORM}"   "docker-archive:${GITHUB_WORKSPACE}/tests/tmp.tar"
+            mv "${GITHUB_WORKSPACE}/tests/tmp.tar" "${out}"
           done
           ls -la ./tests/
       - name: Configure Holodeck e2e test config (kernel, OS, instance)
