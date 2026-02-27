@@ -212,7 +212,7 @@ jobs:
       - name: Download all kernel-version artifacts
         uses: actions/download-artifact@v7
         with:
-          pattern: kernel-version-*
+          pattern: kernel-version*${{ matrix.lts_kernel }}*${{ matrix.dist }}
           path: ./kernel-version-artifacts
           merge-multiple: true
   
