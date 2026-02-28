@@ -352,11 +352,9 @@ jobs:
           KERNEL_VERSION="${{ matrix.kernel_version }}"
           if [[ "$KERNEL_VERSION" == *-arm64 ]]; then
             echo "PLATFORM=arm64" >> $GITHUB_ENV
-            echo "PLATFORM_SUFFIX=-arm64" >> $GITHUB_ENV
             KERNEL_VERSION="${KERNEL_VERSION%-arm64}"
           else
             echo "PLATFORM=amd64" >> $GITHUB_ENV
-            echo "PLATFORM_SUFFIX=" >> $GITHUB_ENV
           fi
           # Extract the last segment after the last dash
           DIST=${KERNEL_VERSION##*-}
@@ -376,18 +374,6 @@ jobs:
       - name: Install skopeo
         run: |
           sudo apt-get update && sudo apt-get install -y skopeo
-      - name: Extract driver image for platform
-        run: |
-          ls -la ./tests/
-          for f in "${GITHUB_WORKSPACE}"/tests/driver-images-*-"${KERNEL_VERSION}"-"${DIST}".tar; do
-            if [ ! -f "$f" ]; then
-              continue
-            fi
-            out="${f%.tar}${PLATFORM_SUFFIX}.tar"
-            skopeo copy --override-os linux --override-arch "${PLATFORM}" "oci-archive:${f}" "docker-archive:${GITHUB_WORKSPACE}/tests/tmp.tar"
-            mv "${GITHUB_WORKSPACE}/tests/tmp.tar" "${out}"
-          done
-          ls -la ./tests/
       - name: Configure Holodeck e2e test config (kernel, OS, instance)
         run: |
           yq eval '.spec += {"kernel": {"version": strenv(KERNEL_VERSION)}}' -i tests/holodeck_ubuntu.yaml
@@ -441,7 +427,9 @@ jobs:
             TEST_CASE_ARGS="${GPU_OPERATOR_OPTIONS} --set driver.version=${DRIVER_VERSION}"
             # add escape character for space
             TEST_CASE_ARGS=$(printf '%q ' "$TEST_CASE_ARGS")
-            IMAGE_PATH="./tests/driver-images-${DRIVER_VERSION}-${KERNEL_VERSION}-${DIST}${{ env.PLATFORM_SUFFIX }}.tar"
+            IMAGE_PATH="./tests/driver-images-${DRIVER_VERSION}-${KERNEL_VERSION}-${DIST}.tar"
+            skopeo copy --override-os linux --override-arch "${PLATFORM}" "oci-archive:${IMAGE_PATH}" "docker-archive:./tests/tmp.tar"
+            mv "./tests/tmp.tar" "${IMAGE_PATH}"
             ./tests/ci-run-e2e.sh "${TEST_CASE}" "${TEST_CASE_ARGS}" ${IMAGE_PATH} || status=$?
             if [ $status -eq 1 ]; then
               echo "e2e validation failed for driver version $DRIVER_VERSION with status $status"
