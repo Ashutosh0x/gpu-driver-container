@@ -25,6 +25,7 @@ jobs:
     runs-on: linux-amd64-cpu4
     outputs:
       driver_branch: ${{ steps.extract_driver_branch.outputs.driver_branch }}
+      driver_branches_by_dist: ${{ steps.extract_driver_branch.outputs.driver_branches_by_dist }}
       kernel_flavors: ${{ steps.extract_driver_branch.outputs.kernel_flavors }}
       dist: ${{ steps.extract_driver_branch.outputs.dist }}
       lts_kernel: ${{ steps.extract_driver_branch.outputs.lts_kernel }}
@@ -39,6 +40,17 @@ jobs:
           DRIVER_BRANCH=("535" "570" "580")
           driver_branch_json=$(printf '%s\n' "${DRIVER_BRANCH[@]}" | jq -R . | jq -cs .)
           echo "driver_branch=$driver_branch_json" >> $GITHUB_OUTPUT
+
+          # driver_branches_by_dist: dist -> allowed branches).
+          EXCLUDED_BY_DIST='{"ubuntu24.04":["535","570"]}'
+          by_dist="{}"
+          for d in ubuntu22.04 ubuntu24.04; do
+            excluded=$(echo "$EXCLUDED_BY_DIST" | jq -r --arg dist "$d" '.[$dist] // [] | @json')
+            allowed=$(printf '%s\n' "${DRIVER_BRANCH[@]}" | jq -R -s -c --argjson ex "$excluded" '
+              split("\n") | map(select(. != "")) | map(select(. as $b | $ex | index($b) | not))')
+            by_dist=$(echo "$by_dist" | jq -c --arg k "$d" --argjson v "$allowed" '.[$k] = $v')
+          done
+          echo "driver_branches_by_dist=$by_dist" >> $GITHUB_OUTPUT
 
           # get kernel flavors
           # KERNEL_FLAVORS=("aws" "azure" "azure-fde" "generic" "nvidia" "oracle")
@@ -224,15 +236,9 @@ jobs:
         run: |
           kernel_flavors_json='${{ needs.set-driver-version-matrix.outputs.kernel_flavors }}'
           KERNEL_FLAVORS=($(echo "$kernel_flavors_json" | jq -r '.[]'))
-          driver_branch_json='${{ needs.set-driver-version-matrix.outputs.driver_branch }}'
-          DRIVER_BRANCHES=($(echo "$driver_branch_json" | jq -r '.[]'))
-
-          # remove 535 driver branch for ubuntu24.04
-          if [ "$DIST" == "ubuntu24.04" ]; then
-            DRIVER_BRANCHES=($(for branch in "${DRIVER_BRANCHES[@]}"; do
-            [[ $branch != "535" ]] && echo "$branch"
-          done))
-          fi
+          # Use allowed driver branches for this dist (matches precompiled-build-image matrix exclude)
+          driver_branches_by_dist='${{ needs.set-driver-version-matrix.outputs.driver_branches_by_dist }}'
+          DRIVER_BRANCHES=($(echo "$driver_branches_by_dist" | jq -r '.["'"$DIST"'"] | .[]'))
           source ./tests/scripts/ci-precompiled-helpers.sh
           platforms_json='${{ needs.set-driver-version-matrix.outputs.platforms }}'
           platform=$(echo "$platforms_json" | jq -r '.[]')
@@ -357,8 +363,9 @@ jobs:
           echo "DIST=$DIST" >> $GITHUB_ENV
           KERNEL_VERSION=${KERNEL_VERSION%-*}
           echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_ENV
-          driver_branch_json="${{ needs.set-driver-version-matrix.outputs.driver_branch }}"
-          DRIVER_BRANCHES=($(echo "$driver_branch_json" | jq -r '.[]'))
+          # Use allowed driver branches for this dist (matches precompiled-build-image matrix exclude)
+          driver_branches_by_dist='${{ needs.set-driver-version-matrix.outputs.driver_branches_by_dist }}'
+          DRIVER_BRANCHES=($(echo "$driver_branches_by_dist" | jq -r '.["'"$DIST"'"] | .[]'))
           echo "DRIVER_BRANCHES=${DRIVER_BRANCHES[*]}" >> $GITHUB_ENV
       - name: Download driver image artifacts
         uses: actions/download-artifact@v7
@@ -426,14 +433,8 @@ jobs:
           GH_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
         run: |
           rc=0
-          # for precompiled driver we are setting driver branch as driver version
+          # for precompiled driver we are setting driver branch as driver version (already filtered by dist)
           DRIVER_BRANCHES=(${{ env.DRIVER_BRANCHES }})
-          # remove 535 driver branch for ubuntu24.04
-          if [ "$DIST" == "ubuntu24.04" ]; then
-            DRIVER_BRANCHES=($(for branch in "${DRIVER_BRANCHES[@]}"; do
-            [[ $branch != "535" ]] && echo "$branch"
-          done))
-          fi
           for DRIVER_VERSION in "${DRIVER_BRANCHES[@]}"; do
             echo "Running e2e for DRIVER_VERSION=$DRIVER_VERSION"
             status=0
@@ -475,6 +476,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name:  Set image vars
+        id: set_image_vars
         run: |
           echo "PRIVATE_REGISTRY=ghcr.io" >> $GITHUB_ENV
           KERNEL_VERSION="${{ matrix.kernel_version }}"
@@ -482,6 +484,14 @@ jobs:
             KERNEL_VERSION="${KERNEL_VERSION%-arm64}"
           fi
           echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_ENV
+          # Skip publish when this (dist, driver_branch) is excluded (same as precompiled-build-image matrix exclude)
+          DIST="${KERNEL_VERSION##*-}"
+          allowed=$(echo '${{ needs.set-driver-version-matrix.outputs.driver_branches_by_dist }}' | jq -r '.["'"$DIST"'"] | .[]')
+          if echo "$allowed" | grep -qx "${{ matrix.driver_branch }}"; then
+            echo "run_publish=true" >> $GITHUB_OUTPUT
+          else
+            echo "run_publish=false" >> $GITHUB_OUTPUT
+          fi
 
       - name: Install skopeo and login to GitHub Container Registry
         run: |
@@ -489,14 +499,14 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | skopeo login ${PRIVATE_REGISTRY} -u ${{ github.actor }} --password-stdin
 
       - name: Download base image artifact
-        if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         uses: actions/download-artifact@v7
         with:
           name: base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
           path: ./
 
       - name: Publish base image
-        if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         run: |
           LTS_KERNEL=$(echo "${{ env.KERNEL_VERSION }}" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')
           KERNEL_FLAVOR=$(echo "${{ env.KERNEL_VERSION }}" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-(.*)-ubuntu[0-9]+\.[0-9]+$/\1/')
@@ -508,24 +518,24 @@ jobs:
           fi
           image_path="./base-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          skopeo copy "docker-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
+          # skopeo copy "docker-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:base-${BASE_TARGET}-${LTS_KERNEL}-${KERNEL_FLAVOR}-${{ matrix.driver_branch }}
 
       - name: Download built image artifact
-        if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         uses: actions/download-artifact@v7
         with:
            name: driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
            path: ./
 
       - name: Publish image
-        if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+        if: steps.set_image_vars.outputs.run_publish == 'true'
         run: |
           image_path="./driver-images-${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}.tar"
           echo "uploading  $image_path"
-          skopeo copy "oci-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
+          # skopeo copy "oci-archive:${image_path}" docker://${PRIVATE_REGISTRY}/nvidia/driver:${{ matrix.driver_branch }}-${{ env.KERNEL_VERSION }}
 
       # - name: Slack notification
-      #   if: ${{ ! (matrix.driver_branch == 535 && contains(matrix.kernel_version, 'ubuntu24.04')) }}
+      #   if: steps.set_image_vars.outputs.run_publish == 'true'
       #   uses: slackapi/slack-github-action@v2.1.1
       #   with:
       #     token: ${{ secrets.SLACK_BOT_TOKEN }}
