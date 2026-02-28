@@ -14,10 +14,13 @@ get_kernel_versions_to_test() {
         for DRIVER_BRANCH in "${DRIVER_BRANCHES[@]}"; do
             source ./tests/scripts/findkernelversion.sh "${kernel_flavor}" "$DRIVER_BRANCH" "$DIST" "$LTS_KERNEL" "$PLATFORM_SUFFIX" >&2
             if [[ "$should_continue" == true ]]; then
-                KERNEL_VERSION=$(echo "$KERNEL_VERSION" | tr -d ' \n')
-                kernel_versions+=("$KERNEL_VERSION")
+                break
             fi
         done
+        if [[ "$should_continue" == true ]]; then
+            KERNEL_VERSION=$(echo "$KERNEL_VERSION" | tr -d ' \n')
+            kernel_versions+=("$KERNEL_VERSION")
+        fi
     done
     # Remove duplicates
     kernel_versions=($(printf "%s\n" "${kernel_versions[@]}" | sort -u))
